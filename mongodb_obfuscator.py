@@ -682,6 +682,49 @@ class ObfuscatorRegistry:
             self.counters[category] = max(self.counters[category], max_id)
 
 
+def _is_word_char(c):
+    """ASCII identifier character — the class regex word boundaries use."""
+    return c.isascii() and (c.isalnum() or c == "_")
+
+
+class _BoundaryReplacer:
+    """Applies all (original -> obfuscated) pairs in a SINGLE regex pass, but only where the
+    original is not glued to adjacent identifier characters.
+
+    Plain str.replace() corrupts unrelated words: a real collection named ``temp`` mapped to
+    ``collection44`` turns the log word ``attempting`` into ``atcollection44ting``. A common name
+    (``id``/``test``/``log``/``data``/``user``) mangles logs badly and confuses the reader. So each
+    pair only matches as a STANDALONE token: a word boundary is asserted on whichever edge of the
+    original is itself a word character. An edge that is already a non-word char (``/path``,
+    ``user@host``) gets no guard there, so embedded matches are never lost (no under-masking).
+    Single pass over the source text also avoids the old loop's double-replacement (a later pair
+    matching inside an already-substituted value)."""
+
+    _WORD = "A-Za-z0-9_"
+
+    def __init__(self, pairs):
+        self._pairs = list(pairs)          # kept so len() still reports the pair count
+        table = {}
+        alts = []
+        for original, obfuscated in self._pairs:
+            if not original or original in table:
+                continue                   # first (longest) wins on duplicate originals
+            table[original] = obfuscated
+            left = f"(?<![{self._WORD}])" if _is_word_char(original[0]) else ""
+            right = f"(?![{self._WORD}])" if _is_word_char(original[-1]) else ""
+            alts.append(f"(?:{left}{re.escape(original)}{right})")
+        self._table = table
+        self._rx = re.compile("|".join(alts)) if alts else None
+
+    def __len__(self):
+        return len(self._pairs)
+
+    def apply(self, text):
+        if not self._rx or not text:
+            return text
+        return self._rx.sub(lambda m: self._table.get(m.group(0), m.group(0)), text)
+
+
 # =============================================================================
 # MongoObfuscator — unified log + FTDC obfuscation
 # =============================================================================
@@ -1145,14 +1188,14 @@ class MongoObfuscator:
         for category, mapping in self.registry.categories.items():
             for original, obfuscated in mapping.items():
                 replacements.append((original, obfuscated))
+        # Longest-first so e.g. host10 is considered before host1.
         replacements.sort(key=lambda x: len(x[0]), reverse=True)
-        return replacements
+        # Token-boundary-aware single-pass replacer (see _BoundaryReplacer): masking a name must
+        # not corrupt an unrelated word that merely contains it as a substring.
+        return _BoundaryReplacer(replacements)
 
     def _apply_replacements(self, text, replacements):
-        for original, obfuscated in replacements:
-            if original in text:
-                text = text.replace(original, obfuscated)
-        return text
+        return replacements.apply(text)
 
     def _obfuscate_bson_doc(self, doc, replacements):
         """Return a copy of doc with all string values obfuscated."""
