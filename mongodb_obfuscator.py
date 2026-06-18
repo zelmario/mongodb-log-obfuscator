@@ -1192,13 +1192,18 @@ class MongoObfuscator:
                 try:
                     obj = json.loads(line)
                     self.deep_discover(obj)
-                    attr = obj.get("attr", {})
-                    if isinstance(attr, dict):
-                        for cmd_key in ("command", "cmdObj",
-                                        "originatingCommand"):
-                            if cmd_key in attr and isinstance(
-                                    attr[cmd_key], dict):
-                                self._discover_command_data(attr[cmd_key])
+                    # A log line can be valid JSON that is NOT an object — e.g. a bare
+                    # quoted string or number, common in PBM / mixed container logs.
+                    # Only mongod structured lines have an "attr" dict; guard before .get
+                    # so a non-dict line doesn't raise AttributeError and abort the file.
+                    if isinstance(obj, dict):
+                        attr = obj.get("attr", {})
+                        if isinstance(attr, dict):
+                            for cmd_key in ("command", "cmdObj",
+                                            "originatingCommand"):
+                                if cmd_key in attr and isinstance(
+                                        attr[cmd_key], dict):
+                                    self._discover_command_data(attr[cmd_key])
                 except json.JSONDecodeError:
                     self._discover_freetext(line)
         print(f"           {count} lines", file=sys.stderr)
