@@ -190,6 +190,16 @@ SKIP_KEYS = {
     "numRecords", "numIndexes",
 }
 
+# Slow-query / command METADATA keys whose string values are diagnostic, not PII — plan shapes,
+# query/plan hashes, framework/protocol names. When redacting a query_meta blob these are the
+# string values we KEEP; every other string is customer-derived and gets redacted. Host / user /
+# appName / comment keys are deliberately NOT here — those are sensitive and get redacted.
+_DIAGNOSTIC_SAFE_KEYS = {
+    "type", "planSummary", "queryFramework", "queryExecutionEngine",
+    "queryHash", "planCacheKey", "queryShapeHash", "protocol",
+    "replanReason", "cursorType", "readPreference", "mode",
+}
+
 # =============================================================================
 # Embedded BSON: keys whose string values are SAFE and should NOT be obfuscated
 # =============================================================================
@@ -683,6 +693,59 @@ class ObfuscatorRegistry:
 
 
 # =============================================================================
+# Log-pipeline NDJSON envelope (non-native mongod logs)
+# =============================================================================
+# Some logging pipelines (e.g. a Kubernetes log collector) DO NOT emit native mongod structured
+# JSON — they re-wrap each event in a custom envelope carrying infra identity (mongo_cluster /
+# replicaset / pod) plus the original event split into free-text + payload fields (message /
+# query / query_meta), and pretty-print each record across many lines. Native handling reads a
+# log line-by-line as JSON, so it sees neither the infra fields nor the db/collection/host and
+# document payloads buried in message/query/query_meta — they would leak. We detect the envelope,
+# mask the infra identity + namespace, and REDACT the untrusted query/document payloads wholesale.
+
+_ENVELOPE_PAYLOAD_KEYS = ("message", "query", "query_meta")
+
+
+def _looks_like_envelope(path, probe_bytes=16384):
+    """Cheap signature sniff on the file head — avoids a full parse during classification."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            head = f.read(probe_bytes)
+    except OSError:
+        return False
+    if '"mongo_cluster"' not in head:
+        return False
+    if '"pod"' not in head and '"replicaset"' not in head:
+        return False
+    return any(f'"{k}"' in head for k in _ENVELOPE_PAYLOAD_KEYS)
+
+
+def _iter_envelope_records(text):
+    """Yield the concatenated (possibly pretty-printed) JSON objects found in *text*.
+
+    Records are not newline-delimited, so we stream them with raw_decode. A single malformed
+    record resyncs to the next ``{`` rather than aborting the whole file."""
+    decoder = json.JSONDecoder()
+    idx, n = 0, len(text)
+    while idx < n:
+        while idx < n and text[idx] in " \t\r\n":
+            idx += 1
+        if idx >= n:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            nxt = text.find("{", idx + 1)
+            if nxt == -1:
+                break
+            idx = nxt
+            continue
+        idx = end
+        if isinstance(obj, dict):
+            yield obj
+
+
+# =============================================================================
 # MongoObfuscator — unified log + FTDC obfuscation
 # =============================================================================
 
@@ -991,6 +1054,148 @@ class MongoObfuscator:
                 continue
             self._register("data", value)
 
+    # ----- Log-pipeline envelope (non-native mongod logs) -----
+    #
+    # These records are NOT trusted for surgical value-masking: the query command, the reconstructed
+    # ``attr`` document images, and the slow-query metadata embed the customer's schema (field
+    # names), document images (products, sellers, addresses, URLs) and free-text. Picking sensitive
+    # leaves out of them is fragile — one missed key leaks. So we REDACT those payloads WHOLESALE on
+    # the way out and keep only what is provably non-sensitive: the masked infra identity
+    # (cluster/replset/pod), the masked namespace, and MongoDB's own numeric performance counters.
+
+    @staticmethod
+    def _is_envelope_record(obj):
+        return (isinstance(obj, dict) and "mongo_cluster" in obj
+                and ("pod" in obj or "replicaset" in obj)
+                and any(k in obj for k in _ENVELOPE_PAYLOAD_KEYS))
+
+    def _discover_envelope_file(self, path):
+        print(f"  [env]  {path}", file=sys.stderr)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        count = 0
+        for rec in _iter_envelope_records(text):
+            count += 1
+            self._discover_envelope_record(rec)
+        print(f"           {count} envelope records", file=sys.stderr)
+        return count
+
+    def _discover_envelope_record(self, rec):
+        """Register only the identifiers we KEEP (masked) in the output. Everything else in the
+        record is redacted wholesale by _redact_envelope_record, so it need not be discovered."""
+        # Infrastructure identity. The logical cluster name and the replica-set name both belong
+        # to the replset family; the pod name is a host. Longest-first replacement handles the
+        # fact that one is a substring of another (cluster ⊂ replset ⊂ pod).
+        for key in ("mongo_cluster", "replicaset"):
+            val = rec.get(key)
+            if isinstance(val, str) and val.strip():
+                self._register("replset", val.strip())
+        pod = rec.get("pod")
+        if isinstance(pod, str) and pod.strip():
+            self._discover_host_value(pod.strip())
+
+        # The human message text (before ``attr=``) is kept; scan it for stray hosts/emails/IPs.
+        msg = rec.get("message")
+        if isinstance(msg, str):
+            head = msg.split("attr=", 1)[0]
+            self._discover_freetext(head)
+
+        # query_meta's namespace is the one query identifier we keep — register it (masks db+coll).
+        qm = self._coerce_envelope_doc(rec.get("query_meta"))
+        if isinstance(qm, dict):
+            ns = qm.get("ns")
+            if isinstance(ns, str) and "." in ns:
+                self._discover_namespace(ns)
+
+    @staticmethod
+    def _coerce_envelope_doc(val):
+        """A query/query_meta field may be a JSON string or an already-parsed object."""
+        if isinstance(val, str):
+            try:
+                return json.loads(val)
+            except json.JSONDecodeError:
+                return None
+        if isinstance(val, (dict, list)):
+            return val
+        return None
+
+    def _replace_envelope_file(self, input_path, output_path, replacements):
+        print(f"  [env]  {input_path} -> {output_path}", file=sys.stderr)
+        with open(input_path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        with open(output_path, "w", encoding="utf-8") as fout:
+            for rec in _iter_envelope_records(text):
+                rec = self._redact_envelope_record(rec, replacements)
+                # Emit one record per line (NDJSON) — readable and re-parseable downstream.
+                fout.write(json.dumps(rec, ensure_ascii=False))
+                fout.write("\n")
+
+    def _redact_envelope_record(self, rec, replacements):
+        if not isinstance(rec, dict):
+            return rec
+        out = {}
+        for key, val in rec.items():
+            if key in ("mongo_cluster", "replicaset", "pod") and isinstance(val, str):
+                out[key] = self._apply_replacements(val, replacements)
+            elif key == "message" and isinstance(val, str):
+                out[key] = self._redact_envelope_message(val, replacements)
+            elif key == "query":
+                # The command (filter/projection/documents) — never safe to keep. Redact wholesale.
+                out[key] = "<redacted-query>" if val is not None else None
+            elif key == "query_meta":
+                qm = self._coerce_envelope_doc(val)
+                out[key] = self._redact_query_meta(qm, replacements) if qm is not None else val
+            elif isinstance(val, str):
+                # Other envelope fields (severity, component, context_, timestamps) — mask any
+                # known identifier that leaked in, otherwise pass through.
+                out[key] = self._apply_replacements(val, replacements)
+            else:
+                out[key] = val
+        return out
+
+    def _redact_envelope_message(self, msg, replacements):
+        """Keep the mongod message TEXT (masked); redact the reconstructed ``attr={...}`` document
+        image wholesale — it is the inserted/updated customer document."""
+        marker = msg.find("attr=")
+        head = msg if marker == -1 else msg[:marker]
+        head = self._apply_replacements(head, replacements)
+        # A slow-query message embeds ``planSummary=IXSCAN { field: 1 }`` in the text — the index
+        # key spec leaks schema field names, so redact the brace contents (keep the stage name).
+        if "planSummary=" in head:
+            head = re.sub(r"\{[^{}]*\}", "{ <redacted> }", head)
+        return head if marker == -1 else head + "attr=<redacted>"
+
+    def _redact_query_meta(self, qm, replacements, depth=0):
+        """Keep only MongoDB's own non-sensitive diagnostics: numbers/booleans (examined/returned
+        counts, durations, lock times), the masked ``ns``, and plan STAGE names (with their index
+        key specs redacted). Every other string is customer-derived → redacted."""
+        if depth > 25:
+            return "<redacted>"
+        if isinstance(qm, dict):
+            out = {}
+            for k, v in qm.items():
+                if isinstance(v, bool) or isinstance(v, (int, float)) or v is None:
+                    out[k] = v
+                elif isinstance(v, (dict, list)):
+                    out[k] = self._redact_query_meta(v, replacements, depth + 1)
+                elif isinstance(v, str):
+                    if k == "ns" or (k == "namespace" and "." in v):
+                        out[k] = self._apply_replacements(v, replacements)
+                    elif k == "planSummary":
+                        # Keep the stage (COLLSCAN/IXSCAN/…); redact the embedded index key spec
+                        # ``{ field: 1 }`` which would otherwise leak schema field names.
+                        out[k] = re.sub(r"\{[^{}]*\}", "{ <redacted> }", v)
+                    elif k in _DIAGNOSTIC_SAFE_KEYS:
+                        out[k] = v
+                    else:
+                        out[k] = "<redacted>"
+                else:
+                    out[k] = v
+            return out
+        if isinstance(qm, list):
+            return [self._redact_query_meta(i, replacements, depth + 1) for i in qm]
+        return qm
+
     # ----- Deep walk for JSON objects (log lines) -----
 
     def deep_discover(self, obj, depth=0):
@@ -1181,6 +1386,8 @@ class MongoObfuscator:
     # ----- Log file processing -----
 
     def _discover_log_file(self, path):
+        if _looks_like_envelope(path):
+            return self._discover_envelope_file(path)
         print(f"  [log]  {path}", file=sys.stderr)
         count = 0
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1205,6 +1412,8 @@ class MongoObfuscator:
         return count
 
     def _replace_log_file(self, input_path, output_path, replacements):
+        if _looks_like_envelope(input_path):
+            return self._replace_envelope_file(input_path, output_path, replacements)
         print(f"  [log]  {input_path} -> {output_path}", file=sys.stderr)
         with open(input_path, "r", encoding="utf-8", errors="replace") as fin, \
              open(output_path, "w", encoding="utf-8") as fout:
