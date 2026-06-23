@@ -160,6 +160,20 @@ APP_NAME_KEYS = {"appName", "clientName"}
 FREETEXT_KEYS = {"msg", "error", "errmsg", "reason", "message", "info",
                  "errorMessage", "errorMsg", "err_msg", "description", "desc"}
 
+# Opaque auth/security CONFIG blobs (FTDC getCmdLineOpts/setParameter, log config dumps) whose
+# values embed sensitive infra detail — hostnames (often single-label, undetectable as FQDNs),
+# OIDC issuers/tenants/audiences/clientIds, LDAP servers, key/cert paths. Key-based masking can't
+# reach inside the blob and value-based detection can't flag a dotless host, so REDACT the whole
+# value. These are configuration, not metrics — redacting them loses no FTDC diagnostic value.
+SENSITIVE_CONFIG_KEYS = {
+    "oidcIdentityProviders",
+    "auditLog", "auditFilter",          # audit config / filter blobs embed users, hosts, app names
+    "ldapServers", "ldapQueryUser", "ldapQueryPassword", "ldapBindDN", "ldapBindDn",
+    "kmipServerName", "kmipServerCAFile", "kmipClientCertificateFile",
+    "saslauthdPath", "clusterIpSourceAllowlist", "clusterIpSourceWhitelist",
+}
+_REDACTED_CONFIG = "<redacted-config>"
+
 # Keys whose values are host lists (comma-separated or BSON arrays)
 HOST_LIST_KEYS = {"addresses", "failedHosts", "nodes", "configServers",
                   "listenAddrs", "attemptedHosts",
@@ -1159,7 +1173,11 @@ class MongoObfuscator:
         if isinstance(doc, OrderedDict):
             result = OrderedDict()
             for key, val in doc.items():
-                if isinstance(val, str):
+                if key in SENSITIVE_CONFIG_KEYS:
+                    # Opaque auth/security config blob — redact wholesale; embedded hostnames,
+                    # OIDC tenants/issuers and LDAP servers cannot be masked field-by-field.
+                    result[key] = _REDACTED_CONFIG
+                elif isinstance(val, str):
                     result[key] = self._apply_replacements(val, replacements)
                 elif isinstance(val, (OrderedDict, list)):
                     result[key] = self._obfuscate_bson_doc(val, replacements)
